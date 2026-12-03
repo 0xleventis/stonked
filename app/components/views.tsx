@@ -4,7 +4,6 @@ import { useCallback, useEffect, useState } from "react";
 import { useWallet, shortAddr, WalletButton } from "./wallet";
 import { apiJson, TelegramLink, TradeBox, TxLink } from "./actions";
 
-const STONKED_MINT = "CLrYstF4Fpae8JuiBnw4gGFWYBrCktyVuv1t6S5GhNTG";
 
 function ago(iso: string): string {
   const mins = (Date.now() - new Date(iso).getTime()) / 60000;
@@ -111,9 +110,9 @@ export function WalletView() {
   const [balance, setBalance] = useState<WalletBalance | null>(null);
   const [balanceError, setBalanceError] = useState<string | null>(null);
   const portfolio = usePortfolio(address);
-  // Defaults to the site's own token, so "buy $STONKED" is one click from connecting.
-  const [tradeMint, setTradeMint] = useState(STONKED_MINT);
-  const [tradeSymbol, setTradeSymbol] = useState<string | undefined>("STONKED");
+  // No default token for now — the $STONKED contract address is intentionally not shown anywhere on the site.
+  const [tradeMint, setTradeMint] = useState("");
+  const [tradeSymbol, setTradeSymbol] = useState<string | undefined>(undefined);
   const [copied, setCopied] = useState(false);
 
   const loadBalance = useCallback(async () => {

@@ -93,34 +93,6 @@ function shortMint(mint: string): string {
   return `${mint.slice(0, 4)}…${mint.slice(-4)}`;
 }
 
-// Confirmed live against the mint's own on-chain Token-2022 metadata (name "Stonked Wojak", symbol
-// STONKED) whose metadata JSON's external_url/twitter/telegram all point back at this exact site — not
-// just taken on faith.
-const STONKED_MINT = "CLrYstF4Fpae8JuiBnw4gGFWYBrCktyVuv1t6S5GhNTG";
-
-function StonkedTokenPill() {
-  const [copied, setCopied] = useState(false);
-  function copy() {
-    navigator.clipboard
-      ?.writeText(STONKED_MINT)
-      .then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      })
-      .catch(() => {
-        // Clipboard API can be unavailable (insecure context, permission denied) — the address is still
-        // shown and selectable by hand, so this isn't a hard failure.
-      });
-  }
-  return (
-    <button className="live-pill stonked-ca" title="Click to copy the official $STONKED contract address" onClick={copy}>
-      <span className="live-dot" />
-      <span>$STONKED: {shortMint(STONKED_MINT)}</span>
-      <span className="stonked-ca-copy">{copied ? "copied ✓" : "copy"}</span>
-    </button>
-  );
-}
-
 function sortRows<T extends { symbol: string; createdAt: string; holderCount: number | null; pendingTaxUsd: number | null; lastPayoutAt: string | null; volume24hUsd: number }>(
   rows: T[],
   key: SortKey,
@@ -663,7 +635,6 @@ function Dashboard() {
               <button className="btn btn-primary btn-lg" onClick={() => setView("wallet")}>
                 Trade from my wallet
               </button>
-              <StonkedTokenPill />
               {notifPermission === "default" && (
                 <button className="btn btn-sm" title="Get a desktop notification when a starred token pays out" onClick={requestNotifPermission}>
                   🔔 Enable payout alerts

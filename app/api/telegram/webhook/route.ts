@@ -17,7 +17,6 @@ import {
   setSubscriptionThreshold,
 } from "../../../../lib/store";
 import { checkSnapshotInclusion, formatSnapshotCheck } from "../../../../lib/checkSnapshot";
-import { sendStonkedWelcome } from "../../../../lib/stonkedAnnouncement";
 import { harvestMintLive, loadCrankKeypairFromEnv } from "../../../../lib/harvest";
 import { getPortfolioSummary, formatPortfolio } from "../../../../lib/portfolio";
 import { broadcastToAllUsers } from "../../../../lib/broadcast";
@@ -224,8 +223,9 @@ async function handleCallbackQuery(callbackQuery: NonNullable<TelegramUpdate["ca
 }
 
 async function handleMessage(chatIdStr: string, text: string): Promise<void> {
-  const isNewChat = await recordKnownChat(chatIdStr);
-  if (isNewChat) await sendStonkedWelcome(chatIdStr); // never throws — a failed welcome shouldn't block their actual message below
+  // Still recorded so broadcasts reach everyone, but the pinned "official $STONKED contract" welcome is
+  // paused for now — the token address isn't being shown anywhere until further notice.
+  await recordKnownChat(chatIdStr);
 
   // Deep links from the website (t.me/<bot>?start=<payload>) arrive as "/start <payload>". A mint/wallet
   // payload is the website's "Alert me on Telegram" button: treat it exactly as if they'd pasted that
