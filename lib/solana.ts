@@ -46,6 +46,123 @@ export async function resolveTokenAccountOwners(tokenAccounts: string[]): Promis
   return owners;
 }
 
+/** Reads the `decimals` byte at the fixed offset 44 in a Mint account's data — the stable prefix shared
+ * by both classic SPL-Token and Token-2022 Mint accounts regardless of any Token-2022 extensions
+ * appended after it. Used only for human-friendly display (e.g. /premium's payment instructions); the
+ * actual payment-matching logic in lib/premium.ts works entirely in raw units and never needs this. */
+export async function getMintDecimals(mint: string): Promise<number> {
+  const result = await rpc<{ value: { data: [string, string] } | null }>("getAccountInfo", [mint, { encoding: "base64" }]);
+  if (!result.value) throw new Error(`Mint ${mint} not found.`);
+  const buf = Buffer.from(result.value.data[0], "base64");
+  return buf.readUInt8(44);
+}
+
+/** Raw (base-unit) balance of a specific mint's token account for `owner` — "0" if no such account
+ * exists (never bought, or fully sold and the account got closed), matching getWithheldStatus's
+ * `held: false` convention. Used by /sell to compute an exact amount from a percentage. */
+export async function getTokenAccountRawBalance(owner: string, mint: string): Promise<string> {
+  const result = await rpc<{ value: { account: { data: { parsed: { info: { tokenAmount: { amount: string } } } } } }[] }>(
+    "getTokenAccountsByOwner",
+    [owner, { mint }, { encoding: "jsonParsed" }]
+  );
+  return result.value[0]?.account.data.parsed.info.tokenAmount.amount ?? "0";
+}
+
+/** Native SOL balance in lamports — used by /deposit, /balance, /buy (checking there's enough to spend
+ * before quoting a swap) and /withdraw. */
+export async function getSolBalanceLamports(owner: string): Promise<number> {
+  // getBalance's actual JSON-RPC result is {context, value: <lamports>}, not a bare number — confirmed
+  // live: the earlier version of this function returned that whole object, silently producing NaN
+  // everywhere its result was divided by LAMPORTS_PER_SOL (/deposit, /balance).
+  const result = await rpc<{ value: number }>("getBalance", [owner]);
+  return result.value;
+}
+
+export interface IncomingTransfer {
+  signature: string;
+  amountRaw: string; // raw base-unit amount, exactly as Jupiter/on-chain report it — no decimals guesswork
+  blockTime: string | null;
+}
+
+/** Recent incoming SPL/Token-2022 transfers into `owner`'s token account for `mint` — used by
+ * lib/premium.ts to match a subscription payment against a pending invoice by exact raw amount. A token
+ * account that doesn't exist yet (owner has never received this mint) is a real, non-error "no transfers"
+ * case, same convention as getWithheldStatus's `held: false`. Bounded scan, same shape as
+ * fetchHarvestActivity below. */
+export async function fetchIncomingTokenTransfers(owner: string, mint: string, scanLimit = 30): Promise<IncomingTransfer[]> {
+  const accounts = await rpc<{ value: { pubkey: string }[] }>("getTokenAccountsByOwner", [owner, { mint }, { encoding: "jsonParsed" }]);
+  const tokenAccount = accounts.value[0]?.pubkey;
+  if (!tokenAccount) return [];
+
+  const sigs = await rpc<{ signature: string; blockTime: number | null; err: unknown }[]>("getSignaturesForAddress", [tokenAccount, { limit: scanLimit }]);
+  const events: (IncomingTransfer | null)[] = await Promise.all(
+    sigs.map(async (s) => {
+      if (s.err) return null;
+      try {
+        const tx = await rpc<{
+          blockTime: number | null;
+          transaction: { message: { instructions: ParsedInstruction[] } };
+          meta: { innerInstructions?: { instructions: ParsedInstruction[] }[] };
+        } | null>("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }]);
+        if (!tx) return null;
+        const allIns = [...tx.transaction.message.instructions, ...(tx.meta.innerInstructions ?? []).flatMap((ii) => ii.instructions)];
+        for (const ins of allIns) {
+          const parsed = (ins as { parsed?: { type: string; info?: { destination?: string; tokenAmount?: { amount: string } } } }).parsed;
+          if (!parsed) continue;
+          if ((parsed.type === "transferChecked" || parsed.type === "transfer") && parsed.info?.destination === tokenAccount) {
+            const amountRaw = parsed.info.tokenAmount?.amount;
+            if (amountRaw != null) {
+              return { signature: s.signature, amountRaw, blockTime: tx.blockTime ? new Date(tx.blockTime * 1000).toISOString() : null };
+            }
+          }
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    })
+  );
+  return events.filter((e): e is IncomingTransfer => e !== null);
+}
+
+export interface IncomingSolTransfer {
+  signature: string;
+  lamports: number;
+  blockTime: string | null;
+}
+
+/** Recent incoming native-SOL transfers into `owner` — same shape/purpose as fetchIncomingTokenTransfers
+ * above, just for plain SystemProgram transfers instead of SPL/Token-2022 ones. Used by the domain
+ * registry's payment watcher to match a buyer's payment to a pending invoice by exact lamport amount. */
+export async function fetchIncomingSolTransfers(owner: string, scanLimit = 30): Promise<IncomingSolTransfer[]> {
+  const sigs = await rpc<{ signature: string; blockTime: number | null; err: unknown }[]>("getSignaturesForAddress", [owner, { limit: scanLimit }]);
+  const events: (IncomingSolTransfer | null)[] = await Promise.all(
+    sigs.map(async (s) => {
+      if (s.err) return null;
+      try {
+        const tx = await rpc<{
+          blockTime: number | null;
+          transaction: { message: { instructions: ParsedInstruction[] } };
+          meta: { innerInstructions?: { instructions: ParsedInstruction[] }[] };
+        } | null>("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }]);
+        if (!tx) return null;
+        const allIns = [...tx.transaction.message.instructions, ...(tx.meta.innerInstructions ?? []).flatMap((ii) => ii.instructions)];
+        for (const ins of allIns) {
+          const parsed = (ins as { parsed?: { type: string; info?: { destination?: string; lamports?: number } } }).parsed;
+          if (!parsed) continue;
+          if (parsed.type === "transfer" && parsed.info?.destination === owner && parsed.info?.lamports != null) {
+            return { signature: s.signature, lamports: parsed.info.lamports, blockTime: tx.blockTime ? new Date(tx.blockTime * 1000).toISOString() : null };
+          }
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    })
+  );
+  return events.filter((e): e is IncomingSolTransfer => e !== null);
+}
+
 const TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
 /** Every Token-2022 mint this wallet currently holds a nonzero balance of — the starting point for "which

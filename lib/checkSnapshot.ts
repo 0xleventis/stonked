@@ -28,7 +28,7 @@ export type SnapshotCheckResult =
  * mint's own on-chain harvest/withdraw history for context on timing. */
 export async function checkSnapshotInclusion(wallet: string, mint: string): Promise<SnapshotCheckResult> {
   const rewards = await fetchRewards(mint).catch(() => undefined);
-  if (!rewards) return { ok: false, error: "That doesn't look like a stonk.fun reward-launch token." };
+  if (!rewards) return { ok: false, error: "That doesn't look like a stonkfun reward-launch token." };
 
   const [status, activity, pool] = await Promise.all([
     getWithheldStatus(wallet, mint),

@@ -1,11 +1,45 @@
 {
   "crons": [
-    { "path": "/api/cron/scan", "schedule": "*/5 * * * *" },
-    { "path": "/api/cron/watch-rewards", "schedule": "*/2 * * * *" }
+    {
+      "path": "/api/cron/scan",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/watch-rewards",
+      "schedule": "*/2 * * * *"
+    },
+    {
+      "path": "/api/cron/watch-premium",
+      "schedule": "*/5 * * * *"
+    }
   ],
   "functions": {
-    "app/api/cron/scan/route.ts": { "maxDuration": 60 },
-    "app/api/cron/watch-rewards/route.ts": { "maxDuration": 300 },
-    "app/api/recent/route.ts": { "maxDuration": 60 }
+    "app/api/cron/scan/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/cron/watch-rewards/route.ts": {
+      "maxDuration": 300
+    },
+    "app/api/cron/watch-premium/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/recent/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/telegram/webhook/route.ts": {
+      "maxDuration": 120
+    },
+    "app/api/token-fees/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/portfolio/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/tx/harvest/route.ts": {
+      "maxDuration": 60
+    },
+    "app/api/tx/send/route.ts": {
+      "maxDuration": 60
+    }
   }
 }

@@ -1,3 +1,4 @@
+import { Connection } from "@solana/web3.js";
 import { getWalletHoldings, fetchHarvestActivity } from "./solana";
 import { fetchRewards, fetchPoolByMint } from "./stonkfunApi";
 import {
@@ -7,9 +8,19 @@ import {
   allSubscribedWallets,
   tokenSubscribers,
   walletSubscribers,
+  isPremium,
+  tryStartAutoHarvestCooldown,
+  isHarvestPaused,
+  getSubscriptionThreshold,
 } from "./store";
 import { mapWithConcurrency } from "./concurrency";
 import { sendTelegramMessage } from "./telegram";
+import { harvestMintLive, loadCrankKeypairFromEnv } from "./harvest";
+import { onHarvestDetected, onWithdrawDetected, checkMaxHoldTimeouts } from "./strategy";
+
+// Below what a harvest's own gas cost would make worthwhile — matches this project's general "not worth a
+// claim transaction" judgment call used elsewhere (see store.ts's dormant-list comment).
+const AUTO_HARVEST_MIN_PENDING_TAX_USD = 1;
 
 // The wallets this project has been tracking all session — override via WATCH_WALLETS
 // (comma-separated) in .env.local without touching code. Anything self-service-subscribed via the
@@ -128,10 +139,33 @@ export async function pollOnce(): Promise<FeeEvent[]> {
       });
 
       if (!isFirstRun && newestHarvest && newestHarvest.signature !== state.lastHarvestSig) {
-        newEvents.push(makeEvent("harvest", newestHarvest));
+        const event = makeEvent("harvest", newestHarvest);
+        newEvents.push(event);
+        // Strategy trades on the raw signal regardless of who (if anyone) is subscribed — see the
+        // circuit-breaker/no-confirmed-edge caveat in lib/strategy.ts's header comment.
+        await onHarvestDetected(event).catch((err) => console.error(`strategy onHarvestDetected failed for ${mint}:`, err instanceof Error ? err.message : err));
       }
       if (!isFirstRun && newestWithdraw && newestWithdraw.signature !== state.lastWithdrawSig) {
-        newEvents.push(makeEvent("withdraw", newestWithdraw));
+        const event = makeEvent("withdraw", newestWithdraw);
+        newEvents.push(event);
+        await onWithdrawDetected(event).catch((err) => console.error(`strategy onWithdrawDetected failed for ${mint}:`, err instanceof Error ? err.message : err));
+      }
+
+      // Premium perk: proactively harvest on their behalf (crank pays gas) once a subscribed mint's
+      // pending tax crosses a real threshold, instead of waiting for them to run /harvest themselves.
+      // Cooldown is per-mint (not per-chat) since the crank only needs to do this once regardless of how
+      // many premium chats are watching the same mint.
+      if (rewards.pendingTaxUsd >= AUTO_HARVEST_MIN_PENDING_TAX_USD && !(await isHarvestPaused())) {
+        const anyPremium = (await Promise.all(recipients.map((chatId) => isPremium(chatId)))).some(Boolean);
+        if (anyPremium && (await tryStartAutoHarvestCooldown(mint))) {
+          try {
+            const connection = new Connection(process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com", "confirmed");
+            const payer = loadCrankKeypairFromEnv();
+            await harvestMintLive(connection, payer, mint);
+          } catch (err) {
+            console.error(`auto-harvest failed for ${mint}:`, err instanceof Error ? err.message : err);
+          }
+        }
       }
 
       await setWatchState(mint, {
@@ -142,6 +176,8 @@ export async function pollOnce(): Promise<FeeEvent[]> {
       console.error(`pollOnce: mint ${mint} failed, skipping this cycle:`, err instanceof Error ? err.message : err);
     }
   });
+
+  await checkMaxHoldTimeouts().catch((err) => console.error("strategy checkMaxHoldTimeouts failed:", err instanceof Error ? err.message : err));
 
   return newEvents;
 }
@@ -171,6 +207,10 @@ export async function pollAndNotify(): Promise<FeeEvent[]> {
   const byChat = new Map<string, FeeEvent[]>();
   for (const e of events) {
     for (const chatId of e.recipients) {
+      // Premium perk: an optional per-(chat,mint) minimum USD threshold (set via /threshold) — absent
+      // means "alert on everything", same as before this existed.
+      const threshold = await getSubscriptionThreshold(chatId, e.mint);
+      if (threshold > 0 && Math.max(e.pendingUsd, e.pendingTaxUsd) < threshold) continue;
       if (!byChat.has(chatId)) byChat.set(chatId, []);
       byChat.get(chatId)!.push(e);
     }

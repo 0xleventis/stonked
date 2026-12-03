@@ -1,6 +1,10 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { WalletProvider, WalletButton } from "./components/wallet";
+import { TokenActions } from "./components/actions";
+import { TokenFees } from "./components/fees";
+import { WalletView, ToolsView } from "./components/views";
 
 interface Pool {
   mint: string;
@@ -67,6 +71,21 @@ function fmtUsd(n: number | null | undefined): string {
   if (n == null) return "—";
   return n.toLocaleString(undefined, { style: "currency", currency: "USD", maximumFractionDigits: n < 10 ? 4 : 2 });
 }
+// A route timing out at the PLATFORM level (Vercel's own 60s function limit) serves Vercel's own
+// plain-text error page instead of anything this app controls — res.json() then throws a raw
+// "Unexpected token 'A', "An error o"..." SyntaxError, confirmed live against a real user report. That
+// still gets caught by each fetch chain's own .catch, but the message shown was that raw parser error
+// instead of something a person can act on — this turns it into one. (/api/recent itself was also fixed
+// to race an internal deadline so it always answers with real JSON well before hitting that platform
+// limit — this is the defense-in-depth backstop for any OTHER route that ever does the same.)
+async function parseJsonResponse<T>(res: Response): Promise<T> {
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new Error(res.ok ? "Got an unreadable response from the server — try again." : `Server error (${res.status}) — try again.`);
+  }
+}
+
 function tokenInitial(symbol: string): string {
   return (symbol || "?").charAt(0).toUpperCase();
 }
@@ -179,8 +198,8 @@ function HolderList({ mint }: { mint: string }) {
   useEffect(() => {
     let cancelled = false;
     fetch(`/api/holders?mint=${mint}`)
-      .then((res) => res.json())
-      .then((data: { holders?: Holder[]; error?: string }) => {
+      .then((res) => parseJsonResponse<{ holders?: Holder[]; error?: string }>(res))
+      .then((data) => {
         if (cancelled) return;
         if (data.error) setError(data.error);
         else setHolders(data.holders ?? []);
@@ -202,60 +221,6 @@ function HolderList({ mint }: { mint: string }) {
         <div className="holder-line" key={h.address}>
           <span className="holder-addr">{h.owner ?? h.address}</span>
           <span className="holder-amt">{(Number(h.amountRaw) / 10 ** h.decimals).toLocaleString(undefined, { maximumFractionDigits: 2 })}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-interface HarvestEvent {
-  signature: string;
-  blockTime: string | null;
-  type: "harvest" | "withdraw";
-  triggeredBy: string | null;
-}
-
-// Real, on-chain fee-sweep events — deliberately separate from (and not to be confused with) whatever
-// stonk.fun's own lastPayoutAt/payoutCount reports, since live testing in this project found those don't
-// always correspond to a discoverable on-chain event at all. "harvest" is permissionless (any wallet can
-// trigger it, usually as a side effect of unrelated trading — it does NOT mean that wallet is stonk.fun's
-// own distributor); "withdraw" requires the mint's actual withdraw-withheld authority to sign, so it's a
-// stronger (though still not conclusive) signal that whoever runs that authority did something.
-function HarvestActivity({ mint }: { mint: string }) {
-  const [events, setEvents] = useState<HarvestEvent[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`/api/harvest?mint=${mint}`)
-      .then((res) => res.json())
-      .then((data: { events?: HarvestEvent[]; error?: string }) => {
-        if (cancelled) return;
-        if (data.error) setError(data.error);
-        else setEvents(data.events ?? []);
-      })
-      .catch((e) => !cancelled && setError(String(e)));
-    return () => {
-      cancelled = true;
-    };
-  }, [mint]);
-
-  if (error) return <div className="state-msg error">Couldn&rsquo;t load harvest activity: {error}</div>;
-  if (!events) return <div className="state-msg">Scanning recent on-chain activity…</div>;
-  if (events.length === 0) return <div className="state-msg">No harvest/withdraw activity found in this token&rsquo;s last 20 transactions.</div>;
-
-  return (
-    <div className="holders-wrap">
-      <div className="holders-title">On-chain fee-harvest activity (not stonk.fun&rsquo;s reported payouts)</div>
-      {events.map((e) => (
-        <div className="holder-line" key={e.signature}>
-          <span className="holder-addr">
-            <span className={`badge ${e.type === "withdraw" ? "yes" : "no"}`}>{e.type === "withdraw" ? "withdraw" : "harvest"}</span>{" "}
-            {e.blockTime ? `${ageStr(e.blockTime)} ago` : "unknown time"} by {e.triggeredBy ? shortMint(e.triggeredBy) : "unknown"}
-          </span>
-          <a className="holder-amt" href={`https://solscan.io/tx/${e.signature}`} target="_blank" rel="noopener noreferrer" style={{ textDecoration: "none" }}>
-            view ↗
-          </a>
         </div>
       ))}
     </div>
@@ -391,6 +356,17 @@ function useTheme() {
 }
 
 export default function Home() {
+  return (
+    <WalletProvider>
+      <Dashboard />
+    </WalletProvider>
+  );
+}
+
+type View = "scanner" | "wallet" | "tools";
+
+function Dashboard() {
+  const [view, setView] = useState<View>("scanner");
   const [theme, setTheme] = useTheme();
   const { watched, meta: watchMeta, toggle: toggleWatch, acknowledge: acknowledgePayout, hydrated: watchlistHydrated } = useWatchlist();
   const [tab, setTab] = useState<Tab>("dormant");
@@ -406,6 +382,15 @@ export default function Home() {
   const [lastUpdated, setLastUpdated] = useState<string>("connecting…");
   const [manualMint, setManualMint] = useState("");
   const [manualMintError, setManualMintError] = useState<string | null>(null);
+  // Dormant defaults to only tokens worth $51+ in pending fees — below that isn't worth surfacing as
+  // "stuck" (real claim-transaction cost eats it anyway). Toggleable off to see everything.
+  const [minPending, setMinPending] = useState(51);
+  // Every token already carries its paired/quote asset (quoteSymbol — SOL, a stock ticker, WBTC, etc. —
+  // whatever it actually launched against). "All" means no filter; any other value narrows to just that
+  // one paired asset, letting users pick e.g. only the stock-paired tokens instead of scrolling everything.
+  const [quoteFilter, setQuoteFilter] = useState<string>("all");
+  const [page, setPage] = useState(0);
+  const PAGE_SIZE = 100;
 
   // Dormant and Recent only ever show tokens the background scanner has already discovered or that
   // launched in the last 4 hours — there was previously no way to track a specific token by mint address
@@ -435,8 +420,8 @@ export default function Home() {
     const load = () => {
       if (tab === "dormant") {
         fetch("/api/dormant")
-          .then((res) => res.json())
-          .then((data: { entries?: DormantEntry[]; totalCount?: number; error?: string }) => {
+          .then((res) => parseJsonResponse<{ entries?: DormantEntry[]; totalCount?: number; error?: string }>(res))
+          .then((data) => {
             if (cancelled) return;
             if (data.error) setError(data.error);
             else {
@@ -448,13 +433,17 @@ export default function Home() {
           .catch((e) => !cancelled && setError(String(e)));
       } else {
         fetch("/api/recent")
-          .then((res) => res.json())
-          .then((data: { pools?: Pool[]; error?: string }) => {
+          .then((res) => parseJsonResponse<{ pools?: Pool[]; notice?: string; error?: string }>(res))
+          .then((data) => {
             if (cancelled) return;
-            if (data.error) setError(data.error);
-            else {
-              setRecent(data.pools ?? []);
+            if (data.pools) {
+              // A non-empty result always replaces the list; an empty one only does if it's a genuine
+              // "nothing launched" state (no notice) — a soft "still gathering" tick just leaves whatever
+              // was already showing in place rather than blanking it, and the next interval retries.
+              if (data.pools.length > 0 || !data.notice) setRecent(data.pools);
               setLastUpdated(new Date().toLocaleTimeString());
+            } else if (data.error) {
+              setError(data.error);
             }
           })
           .catch((e) => !cancelled && setError(String(e)));
@@ -490,8 +479,8 @@ export default function Home() {
         return;
       }
       fetch(`/api/watchlist?mints=${[...watched].join(",")}`)
-        .then((res) => res.json())
-        .then((data: { pools?: WatchlistEntry[]; error?: string }) => {
+        .then((res) => parseJsonResponse<{ pools?: WatchlistEntry[]; error?: string }>(res))
+        .then((data) => {
           if (cancelled) return;
           if (data.error) {
             if (tabRef.current === "watchlist") setError(data.error);
@@ -572,8 +561,12 @@ export default function Home() {
   }, [watchlistAlerts, watchlist]);
 
   const rows = tab === "dormant" ? dormant ?? [] : tab === "recent" ? recent ?? [] : watchlist ?? [];
+  const quoteOptions = useMemo(() => Array.from(new Set(rows.map((r) => r.quoteSymbol).filter(Boolean))).sort(), [rows]);
   const filtered = rows.filter(
-    (r) => !search.trim() || r.symbol.toLowerCase().includes(search.toLowerCase()) || r.mint.toLowerCase().includes(search.toLowerCase()) || r.name.toLowerCase().includes(search.toLowerCase())
+    (r) =>
+      (!search.trim() || r.symbol.toLowerCase().includes(search.toLowerCase()) || r.mint.toLowerCase().includes(search.toLowerCase()) || r.name.toLowerCase().includes(search.toLowerCase())) &&
+      (minPending <= 0 || (r.pendingTaxUsd ?? 0) >= minPending) &&
+      (quoteFilter === "all" || r.quoteSymbol === quoteFilter)
   );
   const sorted = sortRows(filtered, sortKey, sortDir);
   // Not a spread into Math.max — with thousands of rows (the dormant list alone has grown past 22,000)
@@ -582,51 +575,115 @@ export default function Home() {
   // showing, traced back to this).
   const maxPending = rows.reduce((m, r) => Math.max(m, r.pendingTaxUsd ?? 0), 1);
 
+  const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages - 1);
+  const pageRows = sorted.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE);
+
+  // Whenever the underlying row set changes shape (switch tab, search, filter, re-sort), page 3 of the
+  // OLD results is almost never page 3 of the new ones — safer to snap back to the top than risk landing
+  // on a page that's now empty or showing the wrong slice.
+  useEffect(() => {
+    setPage(0);
+  }, [tab, search, minPending, quoteFilter, sortKey, sortDir]);
+
+  // Ticker: the biggest stuck-fee piles right now, scrolling across the top like a stock tape.
+  const tickerItems = useMemo(
+    () => [...(dormant ?? [])].sort((a, b) => b.pendingTaxUsd - a.pendingTaxUsd).slice(0, 24),
+    [dormant]
+  );
+
+  const NAV: { id: View; label: string }[] = [
+    { id: "scanner", label: "Scanner" },
+    { id: "wallet", label: "My wallet" },
+    { id: "tools", label: "Tools & bot" },
+  ];
+
   return (
-    <div className="page">
-      <div className="topbar">
-        <div className="brand">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img className="brand-mark" src="/logo-64.png" alt="Stonked" />
-          <div>
-            <div className="brand-name">Stonked</div>
-            <div className="brand-sub">
-              Live surveillance of stonk.fun&rsquo;s full token history — dormant tokens with real, unclaimed fee revenue piling up, and everything
-              launched in the last 4 hours. Not limited to any one launchpad&rsquo;s own tokens.
-            </div>
-            <StonkedTokenPill />
-          </div>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          {notifPermission === "default" && (
-            <button className="theme-toggle" title="Get a Windows/desktop notification when a starred token pays out" onClick={requestNotifPermission}>
-              🔔 Enable payout alerts
-            </button>
-          )}
-          {notifPermission === "granted" && (
-            <span className="live-pill" title="Desktop notifications are on for new watchlist payouts">
-              🔔 Alerts on
+    <>
+      <div className="ticker" aria-label="Largest unclaimed fee piles">
+        <div className="ticker-track">
+          {(tickerItems.length > 0 ? [...tickerItems, ...tickerItems] : []).map((d, i) => (
+            <span className="ticker-item" key={`${d.mint}-${i}`}>
+              <b>${d.symbol}</b>
+              <span className="k-stuck">stuck</span>
+              <span className="k-usd">{fmtUsd(d.pendingTaxUsd)}</span>
+              <span className="k-age">{ageStr(d.createdAt)} old</span>
             </span>
-          )}
-          {notifPermission === "denied" && (
-            <span className="live-pill" title="Notifications were blocked — re-enable them in your browser's site settings">
-              🔔 Alerts blocked
-            </span>
-          )}
-          <button
-            className="theme-toggle"
-            title={`Theme: ${theme} (click to change)`}
-            onClick={() => setTheme(theme === "system" ? "light" : theme === "light" ? "dark" : "system")}
-          >
-            {theme === "light" ? "☀️ Light" : theme === "dark" ? "🌙 Dark" : "🖥️ Auto"}
-          </button>
-          <div className="live-pill">
-            <span className="live-dot" />
-            <span>updated {lastUpdated}</span>
-          </div>
+          ))}
+          {tickerItems.length === 0 && <span className="ticker-item">📈 scanning stonkfun for stuck fees…</span>}
         </div>
       </div>
 
+      <header className="topbar">
+        <div className="wrap topbar-inner">
+          <button className="brand" onClick={() => setView("scanner")}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/logo-64.png" alt="" />
+            <span>Stonked</span>
+          </button>
+          <nav className="nav-main">
+            {NAV.map((n) => (
+              <button key={n.id} className={view === n.id ? "on" : ""} onClick={() => setView(n.id)}>
+                {n.label}
+              </button>
+            ))}
+          </nav>
+          <div className="topbar-actions">
+            <button
+              className="icon-btn"
+              title={`Theme: ${theme} (click to change)`}
+              onClick={() => setTheme(theme === "system" ? "light" : theme === "light" ? "dark" : "system")}
+            >
+              {theme === "light" ? "☀️" : theme === "dark" ? "🌙" : "🖥️"}
+            </button>
+            <WalletButton />
+          </div>
+        </div>
+      </header>
+
+      <div className="page wrap">
+      {view === "scanner" && (
+        <section className="hero">
+          <div className="hero-copy">
+            <div className="kicker">
+              <span className="live-dot" /> live · updated {lastUpdated}
+            </div>
+            <h1>
+              Stonks go up.
+              <br />
+              <span className="hl">Fees get stuck.</span>
+            </h1>
+            <p className="hero-lede">
+              We watch every stonkfun token ever launched and surface the dormant ones sitting on real, unclaimed holder fees. Then you can harvest them,
+              trade them and get pinged when they pay — all from your own wallet.
+            </p>
+            <div className="hero-cta">
+              <button className="btn btn-primary btn-lg" onClick={() => setView("wallet")}>
+                Trade from my wallet
+              </button>
+              <StonkedTokenPill />
+              {notifPermission === "default" && (
+                <button className="btn btn-sm" title="Get a desktop notification when a starred token pays out" onClick={requestNotifPermission}>
+                  🔔 Enable payout alerts
+                </button>
+              )}
+              {notifPermission === "granted" && <span className="live-pill">🔔 Alerts on</span>}
+              {notifPermission === "denied" && <span className="live-pill" title="Re-enable notifications in your browser's site settings">🔔 Alerts blocked</span>}
+            </div>
+          </div>
+          <div className="hero-sticker" aria-hidden="true">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/logo-64.png" alt="" />
+            <div className="sticker-tag">$STONKED</div>
+          </div>
+        </section>
+      )}
+
+      {view === "wallet" && <WalletView />}
+      {view === "tools" && <ToolsView />}
+
+      {view === "scanner" && (
+      <>
       <div className="stats">
         <div className="stat">
           <div className="stat-label">Unclaimed fees tracked</div>
@@ -641,7 +698,7 @@ export default function Home() {
         <div className="stat">
           <div className="stat-label">Launched, last 4h</div>
           <div className="stat-value">{recent ? recent.length.toLocaleString() : "—"}</div>
-          <div className="stat-note">Across every stonk.fun launch</div>
+          <div className="stat-note">Across every stonkfun launch</div>
         </div>
         <div className="stat">
           <div className="stat-label">Oldest stuck token</div>
@@ -665,6 +722,25 @@ export default function Home() {
 
       <div className="toolbar">
         <input className="search" placeholder="Search by symbol or mint…" value={search} onChange={(e) => setSearch(e.target.value)} />
+        {quoteOptions.length > 1 && (
+          <select className="theme-toggle" title="Filter by paired/quote asset" value={quoteFilter} onChange={(e) => setQuoteFilter(e.target.value)}>
+            <option value="all">All paired assets</option>
+            {quoteOptions.map((q) => (
+              <option key={q} value={q}>
+                {q}
+              </option>
+            ))}
+          </select>
+        )}
+        {tab === "dormant" && (
+          <button
+            className="theme-toggle"
+            title="Toggle the $51+ pending-fees filter"
+            onClick={() => setMinPending((v) => (v > 0 ? 0 : 51))}
+          >
+            {minPending > 0 ? "✓ ≥ $51 pending" : "≥ $51 pending"}
+          </button>
+        )}
         {tab !== "watchlist" && (
           <button
             className="theme-toggle"
@@ -724,7 +800,7 @@ export default function Home() {
                     {tab === "dormant"
                       ? dormant === null
                         ? "Loading…"
-                        : "No dormant tokens match yet — the background scanner is still working through stonk.fun's full history."
+                        : "No dormant tokens match yet — the background scanner is still working through stonkfun's full history."
                       : tab === "recent"
                         ? recent === null
                           ? "Loading…"
@@ -737,7 +813,14 @@ export default function Home() {
                   </td>
                 </tr>
               )}
-              {sorted.map((r) => {
+              {rows.length > 0 && sorted.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="state-msg">
+                    Nothing matches your search/filter.
+                  </td>
+                </tr>
+              )}
+              {pageRows.map((r) => {
                 const notFound = tab === "watchlist" && "notFound" in r && (r as WatchlistEntry).notFound;
                 const hasAlert = tab === "watchlist" && !notFound && watchlistAlerts.has(r.mint);
                 return (
@@ -762,7 +845,7 @@ export default function Home() {
                       </td>
                       {notFound ? (
                         <td colSpan={5} className="state-msg">
-                          No longer found on stonk.fun — the pool may have been removed.
+                          No longer found on stonkfun — the pool may have been removed.
                         </td>
                       ) : (
                         <>
@@ -779,8 +862,9 @@ export default function Home() {
                     {!notFound && expanded === r.mint && (
                       <tr className="holders-row" key={`${r.mint}-holders`}>
                         <td colSpan={7}>
+                          <TokenFees mint={r.mint} symbol={r.symbol} />
+                          <TokenActions mint={r.mint} symbol={r.symbol} />
                           <HolderList mint={r.mint} />
-                          <HarvestActivity mint={r.mint} />
                         </td>
                       </tr>
                     )}
@@ -790,11 +874,27 @@ export default function Home() {
             </tbody>
           </table>
         )}
+        {!error && sorted.length > PAGE_SIZE && (
+          <div className="toolbar" style={{ justifyContent: "center", gap: 12 }}>
+            <button className="theme-toggle" disabled={currentPage === 0} onClick={() => setPage((p) => Math.max(0, p - 1))}>
+              ← Prev
+            </button>
+            <span className="refresh-note">
+              Page {currentPage + 1} of {totalPages} ({sorted.length.toLocaleString()} tokens)
+            </span>
+            <button className="theme-toggle" disabled={currentPage >= totalPages - 1} onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}>
+              Next →
+            </button>
+          </div>
+        )}
       </div>
+      </>
+      )}
 
-      <div className="footer-note">
-        Data from stonk.fun&rsquo;s own public API + Solana RPC. Not affiliated with stonk.fun.
+      <footer className="footer-note">
+        Data from stonkfun&rsquo;s own public API + Solana RPC · non-custodial: your wallet signs everything · not affiliated with stonkfun.
+      </footer>
       </div>
-    </div>
+    </>
   );
 }

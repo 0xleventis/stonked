@@ -27,6 +27,48 @@ export async function sendTelegramMessage(text: string, chatId?: string): Promis
   }
 }
 
+export interface InlineKeyboardButton {
+  text: string;
+  callback_data: string; // matched against handleCallbackQuery's CALLBACK_COMMANDS map in the webhook route
+}
+
+/** Same as sendTelegramMessage, plus an inline button grid below the text — the /start "menu" (Deposit,
+ * Balance, Buy, Sell, ...), row-major (each inner array is one row). */
+export async function sendTelegramMessageWithKeyboard(text: string, chatId: string, keyboard: InlineKeyboardButton[][]): Promise<void> {
+  const token = requireToken();
+  const res = await fetch(`${API_BASE}/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: keyboard },
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Telegram sendMessage (with keyboard) failed: ${res.status} ${body}`);
+  }
+}
+
+/** Stops the button's loading spinner on the user's client — required after every callback_query, even
+ * one that doesn't need to show a toast (pass no text for a silent ack). Never throws: a failure here
+ * (e.g. the callback is already too old) shouldn't stop the actual action it triggered from proceeding. */
+export async function answerTelegramCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
+  const token = requireToken();
+  try {
+    await fetch(`${API_BASE}/bot${token}/answerCallbackQuery`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
+    });
+  } catch {
+    // best-effort — see comment above
+  }
+}
+
 /** Points Telegram at our deployed webhook so every message sent to the bot gets POSTed there. Run once
  * after deploying (or whenever the deployment URL changes) via scripts/setupTelegramWebhook.ts. */
 export async function setTelegramWebhook(url: string, secretToken: string): Promise<void> {
