@@ -565,7 +565,9 @@ function Dashboard() {
   const filtered = rows.filter(
     (r) =>
       (!search.trim() || r.symbol.toLowerCase().includes(search.toLowerCase()) || r.mint.toLowerCase().includes(search.toLowerCase()) || r.name.toLowerCase().includes(search.toLowerCase())) &&
-      (minPending <= 0 || (r.pendingTaxUsd ?? 0) >= minPending) &&
+      // The $51 toggle only exists on the Dormant tab — brand-new launches rarely have $51 stuck yet, so
+      // applying it to Recent/Watchlist silently hid almost everything behind a filter with no visible switch.
+      (tab !== "dormant" || minPending <= 0 || (r.pendingTaxUsd ?? 0) >= minPending) &&
       (quoteFilter === "all" || r.quoteSymbol === quoteFilter)
   );
   const sorted = sortRows(filtered, sortKey, sortDir);
@@ -756,7 +758,10 @@ function Dashboard() {
             {sortKey === "age" && sortDir === -1 ? "⬆ Oldest first" : "⬇ Newest first"}
           </button>
         )}
-        <span className="refresh-note">auto-refreshing</span>
+        <span className="refresh-note">
+          {filtered.length < rows.length ? `showing ${filtered.length.toLocaleString()} of ${rows.length.toLocaleString()} · ` : ""}
+          auto-refreshing
+        </span>
       </div>
 
       {tab === "watchlist" && (
